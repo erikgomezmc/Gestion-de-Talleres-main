@@ -49,6 +49,68 @@ La API crea `backend/data/taller_norte.db` y la inicializa con datos de demostra
 
 Para usar otra URL de API, define `window.TALLER_API_BASE` antes de cargar `js/api.js`. Si sirves el frontend desde otro puerto/origen, añade ese origen a `FRONTEND_ORIGINS` antes de iniciar la API.
 
+## Problemas encontrados durante el desarrollo y cómo se resolvieron
+
+Durante la construcción del proyecto aparecieron varios errores comunes al trabajar con frontend, API y base de datos en equipos Windows. Esta sección documenta las soluciones aplicadas.
+
+### PowerShell bloqueaba la activación del entorno virtual
+
+Al intentar ejecutar `Activate.ps1`, Windows podía mostrar un mensaje indicando que la ejecución de scripts estaba deshabilitada.
+
+**Solución:** se dejó documentada una opción que no requiere cambiar la política de ejecución global. Desde la carpeta `backend`, se usa directamente el ejecutable del entorno:
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe app.py
+```
+
+También puede activarse el entorno temporalmente en una sesión de PowerShell con `Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass`, pero esta alternativa no afecta permanentemente la configuración del equipo.
+
+### El navegador no podía comunicarse con la API
+
+Al abrir el frontend de una forma distinta a la indicada o iniciar solamente el archivo HTML, el navegador podía mostrar errores de conexión o mensajes CORS. Esto ocurría porque el frontend y la API no estaban ejecutándose como orígenes permitidos.
+
+**Solución:** se inició el frontend con `py -m http.server 8000` y se dejó el frontend configurado para consultar `http://127.0.0.1:5000/api`. La API permite por defecto los orígenes `http://localhost:8000` y `http://127.0.0.1:8000`. Live Server usa normalmente el puerto `5500`, por lo que no está permitido y debe evitarse o añadirse explícitamente en `FRONTEND_ORIGINS`.
+
+### Los datos no aparecían o daban error de conexión
+
+Este problema podía ocurrir al ejecutar la API desde una carpeta distinta o al confundir el servidor de archivos estáticos con el servidor Flask.
+
+**Solución:** se separaron ambos procesos:
+
+- La terminal ubicada en `backend` ejecuta `py app.py` y expone la API en el puerto `5000`.
+- La segunda terminal ubicada en la raíz ejecuta `py -m http.server 8000` y sirve los archivos HTML, CSS y JavaScript.
+
+Si se muestra `address already in use`, debe cerrarse el proceso que usa el puerto correspondiente o cambiarse `PORT` en la configuración antes de iniciar la API.
+
+### La API reportaba una ruta o módulo que no existía
+
+Las rutas importan módulos relativos a la carpeta `backend`. Ejecutar el proyecto desde la carpeta equivocada podía impedir encontrar `src` o `data`.
+
+**Solución:** se verificó la ubicación con `cd backend` antes de iniciar Flask. El servidor debe iniciarse con `py app.py` desde `backend`, mientras que el frontend se sirve desde la raíz que contiene `login.html`.
+
+### SQLite daba errores al guardar información
+
+Al comenzar, era necesario crear varias tablas relacionadas y conservar clientes, vehículos, citas, órdenes, pagos y facturas sin romper las referencias entre ellos.
+
+**Solución:** se centralizó la creación del esquema en `init_db()` y la carga de datos de demostración en `seed_demo_data()`. Además, se activaron las claves externas y se usa `busy_timeout` para reducir errores por conexiones simultáneas. La API crea automáticamente `backend/data/taller_norte.db` en el primer arranque.
+
+Si una base local quedó desactualizada o contiene datos inconsistentes durante las pruebas, se puede detener Flask y sustituirla por una copia nueva después de haber respaldado la información. No se deben borrar ni compartir bases que contengan datos reales.
+
+### Fallaban la autorización o las credenciales
+
+El token JWT puede fallar si cambia el secreto después de iniciar una sesión, si no se define una variable al iniciar Flask o si el navegador conserva una sesión anterior.
+
+**Solución:** se utilizó `JWT_SECRET` con un valor de prueba antes de arrancar la API, se confirmó que todos los procesos usan el mismo secreto y se añadió una limpieza de la sesión guardada en `localStorage` cuando el token no es válido.
+
+En despliegues reales debe generarse un secreto largo y aleatorio; no debe reutilizarse el valor de demostración ni compartirse el archivo de base de datos.
+
+### Los scripts del navegador no se cargaban correctamente
+
+Al abrir módulos JavaScript con rutas incorrectas o al usar una versión antigua del navegador, podían aparecer errores de importación o funciones sin definir.
+
+**Solución:** los archivos HTML incluyen los scripts necesarios desde la raíz del proyecto y `api.js` expone las operaciones mediante módulos ES. Además, se verificó el uso de rutas relativas como `./js/api.js` y se recomienda actualizar el navegador si no reconoce `fetch`, `Headers` o las funciones modernas usadas por la interfaz.
+
 ## Cuentas de demostración
 
 La contraseña para todas las cuentas es `demo123`.
