@@ -1,5 +1,12 @@
+from pathlib import Path
+
+from dotenv import load_dotenv
 from flask import Flask, jsonify
 from flask_cors import CORS
+
+# Lee backend/.env si existe (allí va DATABASE_URL). No sobrescribe variables
+# que ya estén definidas en la terminal.
+load_dotenv(Path(__file__).resolve().parent / ".env")
 
 from src.config import load_config
 from src.db import init_db, seed_demo_data
@@ -46,12 +53,11 @@ def create_app(test_config=None, initialize=True):
     if initialize:
         with app.app_context():
             init_db()
-            seed_demo_data()
+            if app.config["SEED_DEMO_DATA"]:
+                seed_demo_data()
     return app
 
 
-app = create_app()
-
-
 if __name__ == "__main__":
+    app = create_app()
     app.run(host="127.0.0.1", port=app.config["PORT"], debug=app.config["DEBUG"])

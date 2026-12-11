@@ -1,9 +1,9 @@
 import re
-import sqlite3
+import psycopg
 
 from flask import Blueprint, g, jsonify
 
-from src.db import connection
+from src.db import connection, lock_writes
 from src.serializers import serialize_part, serialize_stock_movement, serialize_supplier
 from src.utils import error_response, record_activity, request_json, require_auth
 
@@ -43,11 +43,11 @@ def create_supplier():
         return error_response("Ingresa un correo válido para el proveedor.", 400)
     with connection() as conn:
         cursor = conn.execute(
-            "INSERT INTO suppliers (nombre, telefono, correo) VALUES (?, ?, ?)",
+            "INSERT INTO suppliers (nombre, telefono, correo) VALUES (%s, %s, %s) RETURNING id",
             (name.strip(), phone, email.strip()),
         )
         row = conn.execute(
-            "SELECT * FROM suppliers WHERE id = ?", (cursor.lastrowid,)
+            "SELECT * FROM suppliers WHERE id = %s", (cursor.fetchone()["id"],)
         ).fetchone()
         record_activity(conn, "＋", f"Proveedor registrado: {name.strip()}", "proveedor")
     return jsonify(serialize_supplier(row)), 201
@@ -99,31 +99,32 @@ def create_part():
         with connection() as conn:
             if supplier_id is not None:
                 supplier = conn.execute(
-                    "SELECT id, activo FROM suppliers WHERE id = ?", (supplier_id,)
+                    "SELECT id, activo FROM suppliers WHERE id = %s", (supplier_id,)
                 ).fetchone()
                 if not supplier or not supplier["activo"]:
                     return error_response("Selecciona un proveedor activo.", 400)
             cursor = conn.execute(
                 """
                 INSERT INTO parts (nombre, sku, supplier_id, stock, minimo)
-                VALUES (?, ?, ?, ?, ?)
+                VALUES (%s, %s, %s, %s, %s)
+                RETURNING id
                 """,
                 (name.strip(), sku.strip() or None, supplier_id, stock, minimum),
             )
             row = conn.execute(
-                "SELECT * FROM parts WHERE id = ?", (cursor.lastrowid,)
+                "SELECT * FROM parts WHERE id = %s", (cursor.fetchone()["id"],)
             ).fetchone()
             if stock:
                 conn.execute(
                     """
                     INSERT INTO stock_movements (part_id, kind, cantidad, fecha, user_id)
-                    VALUES (?, 'entry', ?, DATE('now'), ?)
+                    VALUES (%s, 'entry', %s, CURRENT_DATE, %s)
                     """,
                     (row["id"], stock, g.current_user["id"]),
                 )
             record_activity(conn, "▦", f"Repuesto registrado: {name.strip()}")
         return jsonify(serialize_part(row)), 201
-    except sqlite3.IntegrityError:
+    except psycopg.IntegrityError:
         return error_response("Ya existe un repuesto con ese SKU.", 409)
 
 
@@ -160,32 +161,34 @@ def change_stock():
         return error_response("Selecciona una orden para registrar el uso.", 400)
 
     with connection() as conn:
-        conn.execute("BEGIN IMMEDIATE")
-        part = conn.execute("SELECT * FROM parts WHERE id = ?", (part_id,)).fetchone()
+        lock_writes(conn)
+        part = conn.execute("SELECT * FROM parts WHERE id = %s", (part_id,)).fetchone()
         if not part:
             return error_response("No se encontró el repuesto.", 404)
         if kind == "use":
             order = conn.execute(
-                "SELECT codigo FROM work_orders WHERE codigo = ?", (order_code.strip(),)
+                "SELECT codigo FROM work_orders WHERE codigo = %s", (order_code.strip(),)
             ).fetchone()
             if not order:
                 return error_response("No se encontró la orden indicada.", 404)
             if quantity > part["stock"]:
                 return error_response("No hay existencias suficientes.", 409)
         conn.execute(
-            "UPDATE parts SET stock = stock + ? WHERE id = ?",
+            "UPDATE parts SET stock = stock + %s WHERE id = %s",
             (quantity if kind == "entry" else -quantity, part_id),
         )
         cursor = conn.execute(
             """
             INSERT INTO stock_movements (part_id, kind, cantidad, order_code, fecha, user_id)
-            VALUES (?, ?, ?, ?, DATE('now'), ?)
+            VALUES (%s, %s, %s, %s, CURRENT_DATE, %s)
+            RETURNING id
             """,
             (part_id, kind, quantity, order_code.strip() if kind == "use" else None, g.current_user["id"]),
         )
-        updated = conn.execute("SELECT * FROM parts WHERE id = ?", (part_id,)).fetchone()
+        movement_id = cursor.fetchone()["id"]
+        updated = conn.execute("SELECT * FROM parts WHERE id = %s", (part_id,)).fetchone()
         movement = conn.execute(
-            "SELECT * FROM stock_movements WHERE id = ?", (cursor.lastrowid,)
+            "SELECT * FROM stock_movements WHERE id = %s", (movement_id,)
         ).fetchone()
         record_activity(
             conn,

@@ -54,7 +54,7 @@ def require_auth(*allowed_roles):
                 user = conn.execute(
                     """
                     SELECT id, username, name, email, role, client_id
-                    FROM users WHERE username = ? COLLATE NOCASE
+                    FROM users WHERE lower(username) = lower(%s)
                     """,
                     (payload.get("sub", ""),),
                 ).fetchone()
@@ -72,6 +72,6 @@ def require_auth(*allowed_roles):
 
 def record_activity(conn, icon, title, role_scope=None):
     conn.execute(
-        "INSERT INTO activities (icon, title, time, role_scope) VALUES (?, ?, ?, ?)",
+        "INSERT INTO activities (icon, title, time, role_scope) VALUES (%s, %s, %s, %s)",
         (icon, title, datetime.now(timezone.utc).isoformat(timespec="minutes"), role_scope),
     )
