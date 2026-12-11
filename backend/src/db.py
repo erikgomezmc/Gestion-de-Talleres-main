@@ -1,30 +1,62 @@
 import hashlib
-import os
 import secrets
-import sqlite3
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import date, datetime, time, timezone
 from pathlib import Path
 
+import psycopg
 from flask import current_app
 
 
 PASSWORD_ITERATIONS = 310_000
 ORDER_STATUSES = ("Pendiente", "En reparación", "Terminada", "Entregada")
+SCHEMA_FILE = Path(__file__).resolve().parent.parent / "sql" / "schema.sql"
+# Clave del bloqueo con el que se serializan las escrituras que antes usaban
+# "BEGIN IMMEDIATE" en SQLite (códigos de orden, saldos, stock, facturas).
+WRITE_LOCK_KEY = 7_406_201
 
 
 def utc_now():
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+def _plain(value):
+    """Devuelve fechas y horas como texto ISO, igual que las entregaba SQLite."""
+    if isinstance(value, datetime):
+        return value.isoformat(timespec="seconds")
+    if isinstance(value, (date, time)):
+        return value.isoformat()
+    return value
+
+
+def _dict_row(cursor):
+    names = [column.name for column in cursor.description or ()]
+
+    def make_row(values):
+        return {name: _plain(value) for name, value in zip(names, values)}
+
+    return make_row
+
+
 def get_connection():
-    path = Path(current_app.config["DATABASE"])
-    path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(path, timeout=10)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys = ON")
-    conn.execute("PRAGMA busy_timeout = 10000")
-    return conn
+    url = current_app.config["DATABASE_URL"]
+    if not url:
+        raise RuntimeError(
+            "Define DATABASE_URL con la cadena de conexión de Supabase antes de iniciar la API."
+        )
+    extra = {}
+    schema = current_app.config.get("DB_SCHEMA")
+    if schema:
+        # Solo lo usan las pruebas, para trabajar en un esquema aislado.
+        extra["options"] = f"-c search_path={schema}"
+    return psycopg.connect(
+        url,
+        row_factory=_dict_row,
+        # El pooler de Supabase en modo transacción no admite sentencias preparadas.
+        prepare_threshold=None,
+        connect_timeout=10,
+        **extra,
+    )
 
 
 @contextmanager
@@ -38,6 +70,14 @@ def connection():
         raise
     finally:
         conn.close()
+
+
+def lock_writes(conn):
+    """Equivalente a BEGIN IMMEDIATE de SQLite: una escritura crítica a la vez.
+
+    El bloqueo se libera solo al terminar la transacción (commit o rollback).
+    """
+    conn.execute("SELECT pg_advisory_xact_lock(%s)", (WRITE_LOCK_KEY,))
 
 
 def hash_password(password):
@@ -63,166 +103,17 @@ def verify_password(password, encoded):
 
 
 def init_db():
-    schema = """
-    CREATE TABLE IF NOT EXISTS clients (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        tipo_documento TEXT NOT NULL,
-        numero_documento TEXT NOT NULL UNIQUE,
-        nombres TEXT NOT NULL,
-        apellidos TEXT NOT NULL,
-        telefono TEXT NOT NULL CHECK (telefono <> ''),
-        correo TEXT,
-        direccion TEXT,
-        acepta_politica INTEGER NOT NULL CHECK (acepta_politica = 1),
-        fecha_aceptacion TEXT NOT NULL,
-        fecha_registro TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-        fecha_modificacion TEXT,
-        activo INTEGER NOT NULL DEFAULT 1 CHECK (activo IN (0, 1))
-    );
-
-    CREATE TABLE IF NOT EXISTS users (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        username TEXT NOT NULL UNIQUE COLLATE NOCASE,
-        name TEXT NOT NULL,
-        email TEXT NOT NULL,
-        role TEXT NOT NULL CHECK (role IN ('propietario', 'administrador', 'mecanico', 'cliente', 'proveedor')),
-        password_hash TEXT NOT NULL,
-        client_id INTEGER UNIQUE REFERENCES clients(id)
-    );
-
-    CREATE TABLE IF NOT EXISTS suppliers (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        nombre TEXT NOT NULL,
-        telefono TEXT,
-        correo TEXT,
-        activo INTEGER NOT NULL DEFAULT 1 CHECK (activo IN (0, 1)),
-        fecha_registro TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-    );
-
-    CREATE TABLE IF NOT EXISTS vehicles (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        cliente_id INTEGER NOT NULL REFERENCES clients(id),
-        marca TEXT NOT NULL,
-        modelo TEXT NOT NULL,
-        anio TEXT,
-        placa TEXT NOT NULL UNIQUE COLLATE NOCASE,
-        tipo TEXT NOT NULL,
-        falla TEXT,
-        observaciones TEXT,
-        fecha_registro TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-    );
-
-    CREATE TABLE IF NOT EXISTS appointments (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        vehiculo_id INTEGER NOT NULL REFERENCES vehicles(id),
-        fecha TEXT NOT NULL,
-        hora TEXT NOT NULL,
-        motivo TEXT NOT NULL,
-        status TEXT NOT NULL DEFAULT 'Programada'
-            CHECK (status IN ('Programada', 'Convertida', 'Cancelada')),
-        order_code TEXT UNIQUE REFERENCES work_orders(codigo),
-        fecha_registro TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-    );
-
-    CREATE TABLE IF NOT EXISTS work_orders (
-        codigo TEXT PRIMARY KEY,
-        vehiculo_id INTEGER NOT NULL REFERENCES vehicles(id),
-        motivo TEXT NOT NULL,
-        fecha_ingreso TEXT NOT NULL,
-        status TEXT NOT NULL DEFAULT 'Pendiente'
-            CHECK (status IN ('Pendiente', 'En reparación', 'Terminada', 'Entregada')),
-        mechanic_id INTEGER REFERENCES users(id),
-        total INTEGER NOT NULL DEFAULT 0 CHECK (total >= 0),
-        observaciones TEXT,
-        cita_id INTEGER UNIQUE REFERENCES appointments(id),
-        fecha_registro TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-    );
-
-    CREATE TABLE IF NOT EXISTS payment_methods (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        nombre TEXT NOT NULL UNIQUE COLLATE NOCASE,
-        activo INTEGER NOT NULL DEFAULT 1 CHECK (activo IN (0, 1))
-    );
-
-    CREATE TABLE IF NOT EXISTS payments (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        order_code TEXT NOT NULL REFERENCES work_orders(codigo),
-        valor INTEGER NOT NULL CHECK (valor > 0),
-        fecha TEXT NOT NULL,
-        payment_method_id INTEGER NOT NULL REFERENCES payment_methods(id),
-        fecha_registro TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-    );
-
-    CREATE TABLE IF NOT EXISTS invoices (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        numero TEXT NOT NULL UNIQUE,
-        order_code TEXT NOT NULL UNIQUE REFERENCES work_orders(codigo),
-        descripcion TEXT NOT NULL,
-        total INTEGER NOT NULL CHECK (total >= 0),
-        fecha TEXT NOT NULL,
-        status TEXT NOT NULL DEFAULT 'Pendiente de aprobación'
-            CHECK (status IN ('Pendiente de aprobación', 'Aprobada')),
-        approved_at TEXT,
-        approved_by INTEGER REFERENCES users(id),
-        fecha_modificacion TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-    );
-
-    CREATE TABLE IF NOT EXISTS invoice_notifications (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        invoice_id INTEGER NOT NULL REFERENCES invoices(id),
-        client_id INTEGER NOT NULL REFERENCES clients(id),
-        message TEXT NOT NULL,
-        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-        read_at TEXT,
-        UNIQUE (invoice_id, client_id)
-    );
-
-    CREATE TABLE IF NOT EXISTS parts (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        nombre TEXT NOT NULL,
-        sku TEXT UNIQUE,
-        supplier_id INTEGER REFERENCES suppliers(id),
-        stock INTEGER NOT NULL DEFAULT 0 CHECK (stock >= 0),
-        minimo INTEGER NOT NULL DEFAULT 0 CHECK (minimo >= 0),
-        fecha_registro TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-    );
-
-    CREATE TABLE IF NOT EXISTS stock_movements (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        part_id INTEGER NOT NULL REFERENCES parts(id),
-        kind TEXT NOT NULL CHECK (kind IN ('entry', 'use')),
-        cantidad INTEGER NOT NULL CHECK (cantidad > 0),
-        order_code TEXT REFERENCES work_orders(codigo),
-        fecha TEXT NOT NULL,
-        user_id INTEGER REFERENCES users(id),
-        fecha_registro TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-    );
-
-    CREATE TABLE IF NOT EXISTS activities (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        icon TEXT NOT NULL,
-        title TEXT NOT NULL,
-        time TEXT NOT NULL,
-        role_scope TEXT
-    );
-
-    CREATE INDEX IF NOT EXISTS idx_clients_name ON clients(nombres, apellidos);
-    CREATE INDEX IF NOT EXISTS idx_vehicles_client ON vehicles(cliente_id);
-    CREATE INDEX IF NOT EXISTS idx_orders_vehicle ON work_orders(vehiculo_id);
-    CREATE INDEX IF NOT EXISTS idx_orders_mechanic ON work_orders(mechanic_id);
-    CREATE INDEX IF NOT EXISTS idx_payments_order ON payments(order_code);
-    CREATE INDEX IF NOT EXISTS idx_invoices_order ON invoices(order_code);
-    CREATE INDEX IF NOT EXISTS idx_invoice_notifications_client
-        ON invoice_notifications(client_id, id DESC);
-    CREATE UNIQUE INDEX IF NOT EXISTS idx_appointment_slot
-        ON appointments(fecha, hora) WHERE status = 'Programada';
-    """
+    """Crea las tablas que falten. Es seguro ejecutarlo en cada arranque."""
+    schema = SCHEMA_FILE.read_text(encoding="utf-8")
     with connection() as conn:
-        conn.executescript(schema)
+        # Evita que dos procesos creen el esquema al mismo tiempo.
+        lock_writes(conn)
+        conn.execute(schema)
 
 
 def seed_demo_data():
     with connection() as conn:
+        lock_writes(conn)
         has_demo = conn.execute(
             "SELECT 1 FROM users WHERE username = 'admin' LIMIT 1"
         ).fetchone()
@@ -235,7 +126,7 @@ def seed_demo_data():
                     """
                     UPDATE users
                     SET name = 'Sofía Hernández', email = 'sofia@tallernorte.demo',
-                        client_id = ?
+                        client_id = %s
                     WHERE username = 'cliente' AND role = 'cliente'
                     """,
                     (demo_client["id"],),
@@ -251,10 +142,11 @@ def seed_demo_data():
         for doc_type, doc_number, first, last, phone, email in demo_clients:
             conn.execute(
                 """
-                INSERT OR IGNORE INTO clients
+                INSERT INTO clients
                     (tipo_documento, numero_documento, nombres, apellidos, telefono,
                      correo, acepta_politica, fecha_aceptacion)
-                VALUES (?, ?, ?, ?, ?, ?, 1, ?)
+                VALUES (%s, %s, %s, %s, %s, %s, TRUE, %s)
+                ON CONFLICT DO NOTHING
                 """,
                 (doc_type, doc_number, first, last, phone, email, utc_now()),
             )
@@ -272,8 +164,9 @@ def seed_demo_data():
         for username, name, email, role, client_id in users:
             conn.execute(
                 """
-                INSERT OR IGNORE INTO users (username, name, email, role, password_hash, client_id)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO users (username, name, email, role, password_hash, client_id)
+                VALUES (%s, %s, %s, %s, %s, %s)
+                ON CONFLICT DO NOTHING
                 """,
                 (username, name, email, role, hash_password("demo123"), client_id),
             )
@@ -281,7 +174,7 @@ def seed_demo_data():
         client_ids = {
             row["numero_documento"]: row["id"]
             for row in conn.execute(
-                "SELECT id, numero_documento FROM clients WHERE numero_documento IN (?, ?, ?, ?)",
+                "SELECT id, numero_documento FROM clients WHERE numero_documento IN (%s, %s, %s, %s)",
                 ("1001001001", "1001001002", "1001001003", "1001001004"),
             ).fetchall()
         }
@@ -293,9 +186,10 @@ def seed_demo_data():
         for vehicle in vehicles:
             conn.execute(
                 """
-                INSERT OR IGNORE INTO vehicles
+                INSERT INTO vehicles
                     (cliente_id, marca, modelo, anio, placa, tipo, falla)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                VALUES (%s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT DO NOTHING
                 """,
                 vehicle,
             )
@@ -317,27 +211,30 @@ def seed_demo_data():
         for order in demo_orders:
             conn.execute(
                 """
-                INSERT OR IGNORE INTO work_orders
+                INSERT INTO work_orders
                     (codigo, vehiculo_id, motivo, fecha_ingreso, status, mechanic_id)
-                VALUES (?, ?, ?, DATE('now'), ?, ?)
+                VALUES (%s, %s, %s, CURRENT_DATE, %s, %s)
+                ON CONFLICT DO NOTHING
                 """,
                 order,
             )
 
-        conn.executemany(
-            "INSERT OR IGNORE INTO payment_methods (nombre) VALUES (?)",
-            [("Efectivo",), ("Transferencia",)],
-        )
+        for method in ("Efectivo", "Transferencia"):
+            conn.execute(
+                "INSERT INTO payment_methods (nombre) VALUES (%s) ON CONFLICT DO NOTHING",
+                (method,),
+            )
         existing_activity = conn.execute(
             "SELECT COUNT(*) AS n FROM activities"
         ).fetchone()["n"]
         if existing_activity == 0:
             now = utc_now()
-            conn.executemany(
-                "INSERT INTO activities (icon, title, time) VALUES (?, ?, ?)",
-                [
-                    ("✓", "Orden OT-1046 lista para entrega", now),
-                    ("＋", "Nueva orden de servicio OT-1048", now),
-                    ("↗", "Inventario actualizado", now),
-                ],
-            )
+            for icon, title in (
+                ("✓", "Orden OT-1046 lista para entrega"),
+                ("＋", "Nueva orden de servicio OT-1048"),
+                ("↗", "Inventario actualizado"),
+            ):
+                conn.execute(
+                    "INSERT INTO activities (icon, title, time) VALUES (%s, %s, %s)",
+                    (icon, title, now),
+                )

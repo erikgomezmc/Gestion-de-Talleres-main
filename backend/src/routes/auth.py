@@ -32,7 +32,7 @@ def login():
 
     with connection() as conn:
         user = conn.execute(
-            "SELECT id, username, name, email, role, password_hash FROM users WHERE username = ? COLLATE NOCASE",
+            "SELECT id, username, name, email, role, password_hash FROM users WHERE lower(username) = lower(%s)",
             (username.strip(),),
         ).fetchone()
     if not user or not verify_password(password, user["password_hash"]):

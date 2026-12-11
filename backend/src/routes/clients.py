@@ -1,5 +1,5 @@
 import re
-import sqlite3
+import psycopg
 from math import ceil
 
 from flask import Blueprint, g, jsonify, request
@@ -56,19 +56,19 @@ def _client_search_where(search, active_filter):
     clauses = []
     params = []
     if active_filter in ("activos", "inactivos"):
-        clauses.append("c.activo = ?")
-        params.append(1 if active_filter == "activos" else 0)
+        clauses.append("c.activo = %s")
+        params.append(active_filter == "activos")
     if search:
         term = f"%{search.strip().lower()}%"
         clauses.append(
             """(
-                lower(c.tipo_documento) LIKE ? OR
-                lower(c.numero_documento) LIKE ? OR
-                lower(c.nombres || ' ' || c.apellidos) LIKE ? OR
-                lower(c.telefono) LIKE ? OR
+                lower(c.tipo_documento) LIKE %s OR
+                lower(c.numero_documento) LIKE %s OR
+                lower(c.nombres || ' ' || c.apellidos) LIKE %s OR
+                lower(c.telefono) LIKE %s OR
                 EXISTS (
                     SELECT 1 FROM vehicles v
-                    WHERE v.cliente_id = c.id AND lower(v.placa) LIKE ?
+                    WHERE v.cliente_id = c.id AND lower(v.placa) LIKE %s
                 )
             )"""
         )
@@ -96,7 +96,7 @@ def list_clients():
             f"""
             SELECT c.* FROM clients c{where}
             ORDER BY lower(c.apellidos), lower(c.nombres), c.id
-            LIMIT ? OFFSET ?
+            LIMIT %s OFFSET %s
             """,
             [*params, page_size, (page - 1) * page_size],
         ).fetchall()
@@ -129,7 +129,8 @@ def create_client():
                 INSERT INTO clients
                     (tipo_documento, numero_documento, nombres, apellidos, telefono,
                      correo, direccion, acepta_politica, fecha_aceptacion)
-                VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, TRUE, %s)
+                RETURNING id
                 """,
                 (
                     values["tipoDocumento"],
@@ -142,9 +143,10 @@ def create_client():
                     utc_now(),
                 ),
             )
-            row = conn.execute("SELECT * FROM clients WHERE id = ?", (cursor.lastrowid,)).fetchone()
+            new_id = cursor.fetchone()["id"]
+            row = conn.execute("SELECT * FROM clients WHERE id = %s", (new_id,)).fetchone()
         return jsonify(serialize_client(row)), 201
-    except sqlite3.IntegrityError:
+    except psycopg.IntegrityError:
         return error_response("Ya existe un cliente con ese número de documento.", 409)
 
 
@@ -158,11 +160,11 @@ def client_detail(client_id):
         return error_response("No tienes permisos para consultar clientes.", 403)
 
     with connection() as conn:
-        client = conn.execute("SELECT * FROM clients WHERE id = ?", (client_id,)).fetchone()
+        client = conn.execute("SELECT * FROM clients WHERE id = %s", (client_id,)).fetchone()
         if not client:
             return error_response("No se encontró el cliente.", 404)
         vehicles = conn.execute(
-            "SELECT * FROM vehicles WHERE cliente_id = ? ORDER BY id",
+            "SELECT * FROM vehicles WHERE cliente_id = %s ORDER BY id",
             (client_id,),
         ).fetchall()
         orders = conn.execute(
@@ -172,7 +174,7 @@ def client_detail(client_id):
             JOIN vehicles v ON v.id = o.vehiculo_id
             JOIN clients c ON c.id = v.cliente_id
             LEFT JOIN users u ON u.id = o.mechanic_id
-            WHERE c.id = ?
+            WHERE c.id = %s
             ORDER BY o.fecha_registro DESC, o.codigo DESC
             """,
             (client_id,),
@@ -182,7 +184,7 @@ def client_detail(client_id):
             SELECT p.* FROM payments p
             JOIN work_orders o ON o.codigo = p.order_code
             JOIN vehicles v ON v.id = o.vehiculo_id
-            WHERE v.cliente_id = ?
+            WHERE v.cliente_id = %s
             ORDER BY p.fecha DESC, p.id DESC
             """,
             (client_id,),
@@ -209,15 +211,15 @@ def update_client(client_id):
         return error_response(error, 400)
     try:
         with connection() as conn:
-            existing = conn.execute("SELECT * FROM clients WHERE id = ?", (client_id,)).fetchone()
+            existing = conn.execute("SELECT * FROM clients WHERE id = %s", (client_id,)).fetchone()
             if not existing:
                 return error_response("No se encontró el cliente.", 404)
             conn.execute(
                 """
-                UPDATE clients SET tipo_documento = ?, numero_documento = ?, nombres = ?,
-                    apellidos = ?, telefono = ?, correo = ?, direccion = ?,
-                    fecha_modificacion = ?
-                WHERE id = ?
+                UPDATE clients SET tipo_documento = %s, numero_documento = %s, nombres = %s,
+                    apellidos = %s, telefono = %s, correo = %s, direccion = %s,
+                    fecha_modificacion = %s
+                WHERE id = %s
                 """,
                 (
                     values["tipoDocumento"],
@@ -231,9 +233,9 @@ def update_client(client_id):
                     client_id,
                 ),
             )
-            updated = conn.execute("SELECT * FROM clients WHERE id = ?", (client_id,)).fetchone()
+            updated = conn.execute("SELECT * FROM clients WHERE id = %s", (client_id,)).fetchone()
         return jsonify(serialize_client(updated))
-    except sqlite3.IntegrityError:
+    except psycopg.IntegrityError:
         return error_response("Ya existe un cliente con ese número de documento.", 409)
 
 
@@ -249,10 +251,10 @@ def set_client_active(client_id):
         return error_response("El campo activo debe ser verdadero o falso.", 400)
     with connection() as conn:
         cursor = conn.execute(
-            "UPDATE clients SET activo = ?, fecha_modificacion = ? WHERE id = ?",
-            (int(active), utc_now(), client_id),
+            "UPDATE clients SET activo = %s, fecha_modificacion = %s WHERE id = %s",
+            (active, utc_now(), client_id),
         )
         if cursor.rowcount == 0:
             return error_response("No se encontró el cliente.", 404)
-        row = conn.execute("SELECT * FROM clients WHERE id = ?", (client_id,)).fetchone()
+        row = conn.execute("SELECT * FROM clients WHERE id = %s", (client_id,)).fetchone()
     return jsonify(serialize_client(row))

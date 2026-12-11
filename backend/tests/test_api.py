@@ -1,21 +1,44 @@
+import os
+import uuid
 from datetime import date, timedelta
 
+import psycopg
 import pytest
 
 from app import create_app
 
 
+# Las pruebas necesitan un PostgreSQL de pruebas (local o un proyecto de
+# Supabase solo para pruebas). Cada prueba trabaja en un esquema temporal
+# propio que se borra al terminar, así que no toca las tablas de "public".
+TEST_DATABASE_URL = os.getenv("TEST_DATABASE_URL", "").strip()
+
+pytestmark = pytest.mark.skipif(
+    not TEST_DATABASE_URL,
+    reason="Define TEST_DATABASE_URL para ejecutar las pruebas contra PostgreSQL.",
+)
+
+
 @pytest.fixture
-def client(tmp_path):
-    app = create_app(
-        {
-            "TESTING": True,
-            "RATELIMIT_ENABLED": False,
-            "DATABASE": str(tmp_path / "test.db"),
-            "JWT_SECRET": "test-secret-with-enough-entropy-for-tests",
-        }
-    )
-    return app.test_client()
+def client():
+    schema = f"taller_test_{uuid.uuid4().hex[:12]}"
+    with psycopg.connect(TEST_DATABASE_URL, autocommit=True) as admin:
+        admin.execute(f'CREATE SCHEMA "{schema}"')
+    try:
+        app = create_app(
+            {
+                "TESTING": True,
+                "RATELIMIT_ENABLED": False,
+                "DATABASE_URL": TEST_DATABASE_URL,
+                "DB_SCHEMA": schema,
+                "SEED_DEMO_DATA": True,
+                "JWT_SECRET": "test-secret-with-enough-entropy-for-tests",
+            }
+        )
+        yield app.test_client()
+    finally:
+        with psycopg.connect(TEST_DATABASE_URL, autocommit=True) as admin:
+            admin.execute(f'DROP SCHEMA "{schema}" CASCADE')
 
 
 def authenticate(client, username="admin"):

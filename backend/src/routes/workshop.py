@@ -1,11 +1,11 @@
 import re
-import sqlite3
+import psycopg
 from datetime import datetime
 from math import ceil
 
 from flask import Blueprint, g, jsonify, request
 
-from src.db import connection, utc_now
+from src.db import connection, lock_writes, utc_now
 from src.serializers import (
     serialize_appointment,
     serialize_client,
@@ -28,15 +28,15 @@ def _orders_query(conn, user, order_code=None):
     clauses = []
     params = []
     if user["role"] == "mecanico":
-        clauses.append("o.mechanic_id = ?")
+        clauses.append("o.mechanic_id = %s")
         params.append(user["id"])
     elif user["role"] == "cliente":
-        clauses.append("c.id = ?")
+        clauses.append("c.id = %s")
         params.append(user["client_id"])
     elif user["role"] == "proveedor":
         return []
     if order_code:
-        clauses.append("o.codigo = ?")
+        clauses.append("o.codigo = %s")
         params.append(order_code)
     where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
     return conn.execute(
@@ -58,15 +58,15 @@ def _vehicles_query(conn, user, plate=None):
     clauses = []
     params = []
     if user["role"] == "cliente":
-        clauses.append("v.cliente_id = ?")
+        clauses.append("v.cliente_id = %s")
         params.append(user["client_id"])
     elif user["role"] == "mecanico":
         clauses.append(
-            "EXISTS (SELECT 1 FROM work_orders o WHERE o.vehiculo_id = v.id AND o.mechanic_id = ?)"
+            "EXISTS (SELECT 1 FROM work_orders o WHERE o.vehiculo_id = v.id AND o.mechanic_id = %s)"
         )
         params.append(user["id"])
     if plate:
-        clauses.append("upper(v.placa) = upper(?)")
+        clauses.append("upper(v.placa) = upper(%s)")
         params.append(plate.strip())
     where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
     return conn.execute(
@@ -79,17 +79,17 @@ def _client_filter(search, active_filter):
     clauses = []
     params = []
     if active_filter in ("activos", "inactivos"):
-        clauses.append("c.activo = ?")
-        params.append(1 if active_filter == "activos" else 0)
+        clauses.append("c.activo = %s")
+        params.append(active_filter == "activos")
     if search:
         term = f"%{search.strip().lower()}%"
         clauses.append(
             """(
-                lower(c.tipo_documento) LIKE ? OR
-                lower(c.numero_documento) LIKE ? OR
-                lower(c.nombres || ' ' || c.apellidos) LIKE ? OR
-                lower(c.telefono) LIKE ? OR
-                EXISTS (SELECT 1 FROM vehicles v WHERE v.cliente_id = c.id AND lower(v.placa) LIKE ?)
+                lower(c.tipo_documento) LIKE %s OR
+                lower(c.numero_documento) LIKE %s OR
+                lower(c.nombres || ' ' || c.apellidos) LIKE %s OR
+                lower(c.telefono) LIKE %s OR
+                EXISTS (SELECT 1 FROM vehicles v WHERE v.cliente_id = c.id AND lower(v.placa) LIKE %s)
             )"""
         )
         params.extend([term, term, term, term, term])
@@ -104,7 +104,7 @@ def _client_data(conn, user, page=1, page_size=10, search="", active_filter="act
             f"""
             SELECT c.* FROM clients c{where}
             ORDER BY lower(c.apellidos), lower(c.nombres), c.id
-            LIMIT ? OFFSET ?
+            LIMIT %s OFFSET %s
             """,
             [*params, page_size, (page - 1) * page_size],
         ).fetchall()
@@ -116,7 +116,7 @@ def _client_data(conn, user, page=1, page_size=10, search="", active_filter="act
         }
 
     if user["role"] == "cliente" and user["client_id"]:
-        row = conn.execute("SELECT * FROM clients WHERE id = ?", (user["client_id"],)).fetchone()
+        row = conn.execute("SELECT * FROM clients WHERE id = %s", (user["client_id"],)).fetchone()
         return ([serialize_client(row)] if row else []), {
             "page": 1,
             "pageSize": 1,
@@ -131,7 +131,7 @@ def _client_data(conn, user, page=1, page_size=10, search="", active_filter="act
             FROM clients c
             JOIN vehicles v ON v.cliente_id = c.id
             JOIN work_orders o ON o.vehiculo_id = v.id
-            WHERE o.mechanic_id = ?
+            WHERE o.mechanic_id = %s
             ORDER BY c.id
             """,
             (user["id"],),
@@ -158,7 +158,7 @@ def _payments_query(conn, user, order_codes):
         ).fetchall()
     if user["role"] != "cliente" or not order_codes:
         return []
-    placeholders = ",".join("?" for _ in order_codes)
+    placeholders = ",".join("%s" for _ in order_codes)
     return conn.execute(
         f"SELECT * FROM payments WHERE order_code IN ({placeholders}) ORDER BY fecha DESC, id DESC",
         order_codes,
@@ -169,7 +169,7 @@ def _invoice_rows(conn, client_id=None):
     clauses = []
     params = []
     if client_id is not None:
-        clauses.append("c.id = ?")
+        clauses.append("c.id = %s")
         params.append(client_id)
     where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
     return conn.execute(
@@ -198,7 +198,7 @@ def _appointment_rows(conn, user):
             """
             SELECT a.* FROM appointments a
             JOIN vehicles v ON v.id = a.vehiculo_id
-            WHERE v.cliente_id = ?
+            WHERE v.cliente_id = %s
             ORDER BY a.fecha, a.hora
             """,
             (user["client_id"],),
@@ -315,7 +315,7 @@ def _create_order(conn, vehicle_id, reason, entry_date, total, mechanic_name=Non
     vehicle = conn.execute(
         """
         SELECT v.id, v.cliente_id, c.activo FROM vehicles v
-        JOIN clients c ON c.id = v.cliente_id WHERE v.id = ?
+        JOIN clients c ON c.id = v.cliente_id WHERE v.id = %s
         """,
         (vehicle_id,),
     ).fetchone()
@@ -327,7 +327,7 @@ def _create_order(conn, vehicle_id, reason, entry_date, total, mechanic_name=Non
     mechanic_id = None
     if mechanic_name:
         mechanic = conn.execute(
-            "SELECT id FROM users WHERE name = ? AND role = 'mecanico'",
+            "SELECT id FROM users WHERE name = %s AND role = 'mecanico'",
             (mechanic_name,),
         ).fetchone()
         if not mechanic:
@@ -341,11 +341,11 @@ def _create_order(conn, vehicle_id, reason, entry_date, total, mechanic_name=Non
         """
         INSERT INTO work_orders
             (codigo, vehiculo_id, motivo, fecha_ingreso, status, mechanic_id, total, cita_id)
-        VALUES (?, ?, ?, ?, 'Pendiente', ?, ?, ?)
+        VALUES (%s, %s, %s, %s, 'Pendiente', %s, %s, %s)
         """,
         (order_code, vehicle_id, reason, entry_date, mechanic_id, total, appointment_id),
     )
-    conn.execute("UPDATE vehicles SET falla = ? WHERE id = ?", (reason, vehicle_id))
+    conn.execute("UPDATE vehicles SET falla = %s WHERE id = %s", (reason, vehicle_id))
     record_activity(conn, "＋", f"Nueva orden de servicio {order_code}")
     return order_code, None
 
@@ -406,7 +406,7 @@ def create_order():
         return error_response("El valor estimado debe ser un entero igual o mayor que cero.", 400)
 
     with connection() as conn:
-        conn.execute("BEGIN IMMEDIATE")
+        lock_writes(conn)
         order_code, failure = _create_order(
             conn,
             vehicle_id,
@@ -439,9 +439,9 @@ def update_order(order_code):
         return error_response("El valor total no es válido o no tienes permisos para cambiarlo.", 400)
 
     with connection() as conn:
-        conn.execute("BEGIN IMMEDIATE")
+        lock_writes(conn)
         order = conn.execute(
-            "SELECT * FROM work_orders WHERE codigo = ?", (order_code,)
+            "SELECT * FROM work_orders WHERE codigo = %s", (order_code,)
         ).fetchone()
         if not order:
             return error_response("No se encontró la orden de trabajo.", 404)
@@ -449,7 +449,7 @@ def update_order(order_code):
             return error_response("Solo puedes actualizar tus órdenes asignadas.", 403)
         if total is not None:
             paid = conn.execute(
-                "SELECT COALESCE(SUM(valor), 0) AS total FROM payments WHERE order_code = ?",
+                "SELECT COALESCE(SUM(valor), 0) AS total FROM payments WHERE order_code = %s",
                 (order_code,),
             ).fetchone()["total"]
             if total < paid:
@@ -457,17 +457,17 @@ def update_order(order_code):
         conn.execute(
             """
             UPDATE work_orders
-            SET status = ?, observaciones = COALESCE(?, observaciones),
-                total = COALESCE(?, total)
-            WHERE codigo = ?
+            SET status = %s, observaciones = COALESCE(%s, observaciones),
+                total = COALESCE(%s, total)
+            WHERE codigo = %s
             """,
             (status, observations.strip() if observations is not None else None, total, order_code),
         )
         if observations is not None:
             conn.execute(
                 """
-                UPDATE vehicles SET observaciones = ?
-                WHERE id = (SELECT vehiculo_id FROM work_orders WHERE codigo = ?)
+                UPDATE vehicles SET observaciones = %s
+                WHERE id = (SELECT vehiculo_id FROM work_orders WHERE codigo = %s)
                 """,
                 (observations.strip(), order_code),
             )
@@ -509,7 +509,7 @@ def create_vehicle():
     try:
         with connection() as conn:
             client = conn.execute(
-                "SELECT id, activo FROM clients WHERE id = ?", (cliente_id,)
+                "SELECT id, activo FROM clients WHERE id = %s", (cliente_id,)
             ).fetchone()
             if not client or not client["activo"]:
                 return error_response("No se pueden registrar vehículos para clientes inactivos.", 409)
@@ -517,7 +517,8 @@ def create_vehicle():
                 """
                 INSERT INTO vehicles
                     (cliente_id, marca, modelo, anio, placa, tipo, falla, observaciones)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                RETURNING id
                 """,
                 (
                     cliente_id,
@@ -531,10 +532,10 @@ def create_vehicle():
                 ),
             )
             row = conn.execute(
-                "SELECT * FROM vehicles WHERE id = ?", (cursor.lastrowid,)
+                "SELECT * FROM vehicles WHERE id = %s", (cursor.fetchone()["id"],)
             ).fetchone()
         return jsonify(serialize_vehicle(row)), 201
-    except sqlite3.IntegrityError:
+    except psycopg.IntegrityError:
         return error_response("Ya existe un vehículo con esa placa.", 409)
 
 
@@ -542,7 +543,7 @@ def create_vehicle():
 @require_auth("propietario", "administrador", "mecanico", "cliente")
 def vehicle_history(vehicle_id):
     with connection() as conn:
-        vehicle = conn.execute("SELECT * FROM vehicles WHERE id = ?", (vehicle_id,)).fetchone()
+        vehicle = conn.execute("SELECT * FROM vehicles WHERE id = %s", (vehicle_id,)).fetchone()
         if not vehicle:
             return error_response("No se encontró el vehículo.", 404)
         user = g.current_user
@@ -550,7 +551,7 @@ def vehicle_history(vehicle_id):
             return error_response("No tienes permisos para consultar este vehículo.", 403)
         if user["role"] == "mecanico":
             assigned = conn.execute(
-                "SELECT 1 FROM work_orders WHERE vehiculo_id = ? AND mechanic_id = ?",
+                "SELECT 1 FROM work_orders WHERE vehiculo_id = %s AND mechanic_id = %s",
                 (vehicle_id, user["id"]),
             ).fetchone()
             if not assigned:
@@ -562,7 +563,7 @@ def vehicle_history(vehicle_id):
             JOIN vehicles v ON v.id = o.vehiculo_id
             JOIN clients c ON c.id = v.cliente_id
             LEFT JOIN users u ON u.id = o.mechanic_id
-            WHERE o.vehiculo_id = ?
+            WHERE o.vehiculo_id = %s
             ORDER BY o.fecha_ingreso DESC, o.codigo DESC
             """,
             (vehicle_id,),
@@ -606,11 +607,11 @@ def create_appointment():
 
     try:
         with connection() as conn:
-            conn.execute("BEGIN IMMEDIATE")
+            lock_writes(conn)
             client = conn.execute(
                 """
                 SELECT c.activo FROM vehicles v JOIN clients c ON c.id = v.cliente_id
-                WHERE v.id = ?
+                WHERE v.id = %s
                 """,
                 (vehicle_id,),
             ).fetchone()
@@ -621,16 +622,17 @@ def create_appointment():
             cursor = conn.execute(
                 """
                 INSERT INTO appointments (vehiculo_id, fecha, hora, motivo)
-                VALUES (?, ?, ?, ?)
+                VALUES (%s, %s, %s, %s)
+                RETURNING id
                 """,
                 (vehicle_id, date_value, time_value, reason.strip()),
             )
             row = conn.execute(
-                "SELECT * FROM appointments WHERE id = ?", (cursor.lastrowid,)
+                "SELECT * FROM appointments WHERE id = %s", (cursor.fetchone()["id"],)
             ).fetchone()
             record_activity(conn, "◷", f"Nueva cita para {date_value} {time_value}")
         return jsonify(serialize_appointment(row)), 201
-    except sqlite3.IntegrityError:
+    except psycopg.IntegrityError:
         return error_response("Ese horario ya está ocupado. Selecciona otra fecha u hora.", 409)
 
 
@@ -645,9 +647,9 @@ def convert_appointment(appointment_id):
     if not _valid_total(total):
         return error_response("El valor estimado debe ser un entero igual o mayor que cero.", 400)
     with connection() as conn:
-        conn.execute("BEGIN IMMEDIATE")
+        lock_writes(conn)
         appointment = conn.execute(
-            "SELECT * FROM appointments WHERE id = ?", (appointment_id,)
+            "SELECT * FROM appointments WHERE id = %s", (appointment_id,)
         ).fetchone()
         if not appointment:
             return error_response("No se encontró la cita.", 404)
@@ -664,7 +666,7 @@ def convert_appointment(appointment_id):
         if failure:
             return error_response(*failure)
         conn.execute(
-            "UPDATE appointments SET status = 'Convertida', order_code = ? WHERE id = ?",
+            "UPDATE appointments SET status = 'Convertida', order_code = %s WHERE id = %s",
             (order_code, appointment_id),
         )
         row = _orders_query(conn, g.current_user, order_code)[0]
@@ -692,13 +694,13 @@ def create_payment_method():
     try:
         with connection() as conn:
             cursor = conn.execute(
-                "INSERT INTO payment_methods (nombre) VALUES (?)", (name.strip(),)
+                "INSERT INTO payment_methods (nombre) VALUES (%s) RETURNING id", (name.strip(),)
             )
             row = conn.execute(
-                "SELECT * FROM payment_methods WHERE id = ?", (cursor.lastrowid,)
+                "SELECT * FROM payment_methods WHERE id = %s", (cursor.fetchone()["id"],)
             ).fetchone()
         return jsonify(serialize_payment_method(row)), 201
-    except sqlite3.IntegrityError:
+    except psycopg.IntegrityError:
         return error_response("Ese método de pago ya existe.", 409)
 
 
@@ -720,23 +722,23 @@ def update_payment_method(method_id):
     try:
         with connection() as conn:
             row = conn.execute(
-                "SELECT * FROM payment_methods WHERE id = ?", (method_id,)
+                "SELECT * FROM payment_methods WHERE id = %s", (method_id,)
             ).fetchone()
             if not row:
                 return error_response("No se encontró el método de pago.", 404)
             conn.execute(
-                "UPDATE payment_methods SET nombre = ?, activo = ? WHERE id = ?",
+                "UPDATE payment_methods SET nombre = %s, activo = %s WHERE id = %s",
                 (
                     name.strip() if name is not None else row["nombre"],
-                    int(active) if active is not None else row["activo"],
+                    active if active is not None else row["activo"],
                     method_id,
                 ),
             )
             updated = conn.execute(
-                "SELECT * FROM payment_methods WHERE id = ?", (method_id,)
+                "SELECT * FROM payment_methods WHERE id = %s", (method_id,)
             ).fetchone()
         return jsonify(serialize_payment_method(updated))
-    except sqlite3.IntegrityError:
+    except psycopg.IntegrityError:
         return error_response("Ese método de pago ya existe.", 409)
 
 
@@ -769,19 +771,19 @@ def register_payment():
     if not _valid_date(payment_date):
         return error_response("La fecha del pago no es válida.", 400)
     with connection() as conn:
-        conn.execute("BEGIN IMMEDIATE")
+        lock_writes(conn)
         order = conn.execute(
-            "SELECT total FROM work_orders WHERE codigo = ?", (order_code.strip(),)
+            "SELECT total FROM work_orders WHERE codigo = %s", (order_code.strip(),)
         ).fetchone()
         method = conn.execute(
-            "SELECT id FROM payment_methods WHERE id = ? AND activo = 1", (method_id,)
+            "SELECT id FROM payment_methods WHERE id = %s AND activo", (method_id,)
         ).fetchone()
         if not order:
             return error_response("No se encontró la orden de trabajo.", 404)
         if not method:
             return error_response("El método de pago no está activo.", 409)
         paid = conn.execute(
-            "SELECT COALESCE(SUM(valor), 0) AS total FROM payments WHERE order_code = ?",
+            "SELECT COALESCE(SUM(valor), 0) AS total FROM payments WHERE order_code = %s",
             (order_code.strip(),),
         ).fetchone()["total"]
         if amount > order["total"] - paid:
@@ -789,11 +791,14 @@ def register_payment():
         cursor = conn.execute(
             """
             INSERT INTO payments (order_code, valor, fecha, payment_method_id)
-            VALUES (?, ?, ?, ?)
+            VALUES (%s, %s, %s, %s)
+            RETURNING id
             """,
             (order_code.strip(), amount, payment_date, method_id),
         )
-        row = conn.execute("SELECT * FROM payments WHERE id = ?", (cursor.lastrowid,)).fetchone()
+        row = conn.execute(
+            "SELECT * FROM payments WHERE id = %s", (cursor.fetchone()["id"],)
+        ).fetchone()
         record_activity(conn, "$", f"Pago registrado para la orden {order_code.strip()}")
     return jsonify(serialize_payment(row)), 201
 
@@ -834,14 +839,14 @@ def create_invoice():
 
     try:
         with connection() as conn:
-            conn.execute("BEGIN IMMEDIATE")
+            lock_writes(conn)
             order = conn.execute(
                 """
                 SELECT o.total, o.motivo, c.id AS client_id
                 FROM work_orders o
                 JOIN vehicles v ON v.id = o.vehiculo_id
                 JOIN clients c ON c.id = v.cliente_id
-                WHERE o.codigo = ?
+                WHERE o.codigo = %s
                 """,
                 (order_code.strip(),),
             ).fetchone()
@@ -849,7 +854,7 @@ def create_invoice():
                 return error_response("No se encontró la orden de trabajo.", 404)
             invoice_total = total if total is not None else order["total"]
             paid = conn.execute(
-                "SELECT COALESCE(SUM(valor), 0) AS total FROM payments WHERE order_code = ?",
+                "SELECT COALESCE(SUM(valor), 0) AS total FROM payments WHERE order_code = %s",
                 (order_code.strip(),),
             ).fetchone()["total"]
             if invoice_total < paid:
@@ -860,7 +865,8 @@ def create_invoice():
             cursor = conn.execute(
                 """
                 INSERT INTO invoices (numero, order_code, descripcion, total, fecha)
-                VALUES ('', ?, ?, ?, ?)
+                VALUES ('', %s, %s, %s, %s)
+                RETURNING id
                 """,
                 (
                     order_code.strip(),
@@ -869,19 +875,20 @@ def create_invoice():
                     invoice_date,
                 ),
             )
-            invoice_number = f"FAC-{cursor.lastrowid:05d}"
+            invoice_id = cursor.fetchone()["id"]
+            invoice_number = f"FAC-{invoice_id:05d}"
             conn.execute(
-                "UPDATE invoices SET numero = ? WHERE id = ?",
-                (invoice_number, cursor.lastrowid),
+                "UPDATE invoices SET numero = %s WHERE id = %s",
+                (invoice_number, invoice_id),
             )
             conn.execute(
-                "UPDATE work_orders SET total = ? WHERE codigo = ?",
+                "UPDATE work_orders SET total = %s WHERE codigo = %s",
                 (invoice_total, order_code.strip()),
             )
             record_activity(conn, "＄", f"Factura {invoice_number} registrada")
             row = _invoice_rows(conn)[0]
         return jsonify(serialize_invoice(row)), 201
-    except sqlite3.IntegrityError:
+    except psycopg.IntegrityError:
         return error_response("Esa orden ya tiene una factura registrada.", 409)
 
 
@@ -908,9 +915,9 @@ def update_invoice(invoice_id):
         return error_response("La fecha de la factura no es válida.", 400)
 
     with connection() as conn:
-        conn.execute("BEGIN IMMEDIATE")
+        lock_writes(conn)
         invoice = conn.execute(
-            "SELECT * FROM invoices WHERE id = ?", (invoice_id,)
+            "SELECT * FROM invoices WHERE id = %s", (invoice_id,)
         ).fetchone()
         if not invoice:
             return error_response("No se encontró la factura.", 404)
@@ -918,7 +925,7 @@ def update_invoice(invoice_id):
             return error_response("Solo se pueden editar facturas pendientes de aprobación.", 409)
         updated_total = total if "total" in payload else invoice["total"]
         paid = conn.execute(
-            "SELECT COALESCE(SUM(valor), 0) AS total FROM payments WHERE order_code = ?",
+            "SELECT COALESCE(SUM(valor), 0) AS total FROM payments WHERE order_code = %s",
             (invoice["order_code"],),
         ).fetchone()["total"]
         if updated_total < paid:
@@ -929,8 +936,8 @@ def update_invoice(invoice_id):
         conn.execute(
             """
             UPDATE invoices
-            SET descripcion = ?, total = ?, fecha = ?, fecha_modificacion = ?
-            WHERE id = ?
+            SET descripcion = %s, total = %s, fecha = %s, fecha_modificacion = %s
+            WHERE id = %s
             """,
             (
                 description.strip() if "description" in payload else invoice["descripcion"],
@@ -941,7 +948,7 @@ def update_invoice(invoice_id):
             ),
         )
         conn.execute(
-            "UPDATE work_orders SET total = ? WHERE codigo = ?",
+            "UPDATE work_orders SET total = %s WHERE codigo = %s",
             (updated_total, invoice["order_code"]),
         )
         record_activity(conn, "✎", f"Factura {invoice['numero']} editada")
@@ -953,7 +960,7 @@ def update_invoice(invoice_id):
 @require_auth(*ADMIN_ROLES)
 def approve_invoice(invoice_id):
     with connection() as conn:
-        conn.execute("BEGIN IMMEDIATE")
+        lock_writes(conn)
         invoice = conn.execute(
             """
             SELECT i.*, c.id AS client_id
@@ -961,7 +968,7 @@ def approve_invoice(invoice_id):
             JOIN work_orders o ON o.codigo = i.order_code
             JOIN vehicles v ON v.id = o.vehiculo_id
             JOIN clients c ON c.id = v.cliente_id
-            WHERE i.id = ?
+            WHERE i.id = %s
             """,
             (invoice_id,),
         ).fetchone()
@@ -973,15 +980,15 @@ def approve_invoice(invoice_id):
         approved_at = utc_now()
         conn.execute(
             """
-            UPDATE invoices SET status = 'Aprobada', approved_at = ?, approved_by = ?
-            WHERE id = ?
+            UPDATE invoices SET status = 'Aprobada', approved_at = %s, approved_by = %s
+            WHERE id = %s
             """,
             (approved_at, g.current_user["id"], invoice_id),
         )
         conn.execute(
             """
             INSERT INTO invoice_notifications (invoice_id, client_id, message)
-            VALUES (?, ?, ?)
+            VALUES (%s, %s, %s)
             """,
             (
                 invoice_id,
@@ -1007,7 +1014,7 @@ def list_notifications():
                 n.created_at, n.read_at
             FROM invoice_notifications n
             JOIN invoices i ON i.id = n.invoice_id
-            WHERE n.client_id = ?
+            WHERE n.client_id = %s
             ORDER BY n.id DESC
             """,
             (client_id,),
@@ -1036,20 +1043,20 @@ def mark_notification_read(notification_id):
     with connection() as conn:
         cursor = conn.execute(
             """
-            UPDATE invoice_notifications SET read_at = ?
-            WHERE id = ? AND client_id = ? AND read_at IS NULL
+            UPDATE invoice_notifications SET read_at = %s
+            WHERE id = %s AND client_id = %s AND read_at IS NULL
             """,
             (utc_now(), notification_id, client_id),
         )
         if cursor.rowcount == 0:
             exists = conn.execute(
-                "SELECT 1 FROM invoice_notifications WHERE id = ? AND client_id = ?",
+                "SELECT 1 FROM invoice_notifications WHERE id = %s AND client_id = %s",
                 (notification_id, client_id),
             ).fetchone()
             if not exists:
                 return error_response("No se encontró la notificación.", 404)
         row = conn.execute(
-            "SELECT id, read_at FROM invoice_notifications WHERE id = ?",
+            "SELECT id, read_at FROM invoice_notifications WHERE id = %s",
             (notification_id,),
         ).fetchone()
     return jsonify({"id": row["id"], "readAt": row["read_at"]})
@@ -1063,7 +1070,7 @@ def list_activity():
         rows = conn.execute(
             """
             SELECT icon, title, time FROM activities
-            WHERE role_scope IS NULL OR role_scope = ?
+            WHERE role_scope IS NULL OR role_scope = %s
             ORDER BY id DESC LIMIT 10
             """,
             (user["role"],),
